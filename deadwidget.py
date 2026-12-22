@@ -29,6 +29,9 @@ becomes the item /data the next time an author clicks Publish.
     python deadwidget.py dash.json --dashboard --dash-layer ITEMID/0=layer.json
     python deadwidget.py --dashboard --portal https://org.maps.arcgis.com
         --item DASHBOARDITEMID
+    python deadwidget.py --portal https://org.maps.arcgis.com --item APPITEMID
+        --fields
+    python deadwidget.py --buckets buckets.json
 
 A recorded name shows a renumber: the web map's name for a sublayer, or the
 service description saved before a republish (--before). A binding whose
@@ -39,7 +42,15 @@ id only, and the report says so. A web map that hides a sublayer
 (visibleLayers) or omits it from a layers array it does not otherwise use
 is a WARN: advisory, exit 0.
 
-With --dashboard the input is an ArcGIS Dashboards item's /data. Twelve
+A message action, or a widget that names its map widget, can point at a widget
+that was deleted. That is DANGLING too. --fields also reads each bound layer
+and checks the field names a widget asks for.
+
+With --buckets the input is a list of filters that should share out the rows
+of one layer, such as the categories of a chart. It counts the rows no filter
+keeps and the rows two filters keep.
+
+With --dashboard the input is an ArcGIS Dashboards item's /data. Fourteen
 rules check each dataset against the fields its layer publishes, each chart
 and table against what its query returns, and each filter action against
 its target. BROKEN fails the run, WARN does not.
@@ -124,6 +135,8 @@ STALE_VIEW = ("No map widget in this app shows this map view, so the widget "
 # The shape Experience Builder gives the data source ids it generates. A
 # configInfo key is read as a data source id only when it has this shape or is
 # a declared data source, because other widgets key configInfo by other things.
+WIDGET_ID = re.compile(r"^widget_\d+$")
+
 DS_ID_SHAPE = re.compile(r"^(dataSource_\d+|widget_\d+_output)")
 
 # Web map layer types whose sublayers become data sources of their own.
@@ -1032,6 +1045,88 @@ def collect_refs(app):
     return found
 
 
+def objects(app):
+    """(path, owner, object) for every object in an app configuration."""
+    def walk(node, path, owner):
+        if isinstance(node, dict):
+            yield path, owner, node
+            for key in node:
+                for found in walk(node[key], "%s.%s" % (path, key), owner):
+                    yield found
+        elif isinstance(node, list):
+            for pos, value in enumerate(node):
+                for found in walk(value, "%s[%d]" % (path, pos), owner):
+                    yield found
+
+    for key in app:
+        for sub in app[key] if isinstance(app[key], dict) else {}:
+            value = app[key][sub]
+            for found in walk(value, "%s.%s" % (key, sub), _owner(sub, value)):
+                yield found
+
+
+def lost_widgets(app):
+    """[(Ref, Verdict)] for every id that names a widget the app lacks.
+
+    A message action keeps the widget it listens to and the widget it acts on.
+    A widget such as a table keeps the map widgets it works with. A layout
+    keeps the widget of each cell, and an empty cell fails nothing.
+    """
+    out = []
+    for path, owner, node in objects(app):
+        maps = node.get("useMapWidgetIds")
+        named = [(key, node.get(key)) for key in ("widgetId",
+                                                  "messageWidgetId")]
+        named += [("useMapWidgetIds[%d]" % pos, value) for pos, value
+                  in enumerate(maps if isinstance(maps, list) else [])]
+        for key, wid in named:
+            if not isinstance(wid, str) or not WIDGET_ID.match(wid) \
+                    or wid in app["widgets"]:
+                continue
+            verdict = Verdict(DANGLING, "this app has no widget with that id")
+            if path.startswith("layouts."):
+                verdict = Verdict(INERT, "this app has no widget with that "
+                                         "id, so the layout cell is empty")
+            out.append((Ref(wid, "%s.%s" % (path, key), owner), verdict))
+    return out
+
+
+def field_uses(app):
+    """[(data source id, field names, path, owner)] of the fields each widget
+    asks for. A data view's fields are those of the data source it is a view
+    of, so the main id is used when there is one."""
+    out = []
+    for path, owner, node in objects(app):
+        dsid = node.get("mainDataSourceId") or node.get("dataSourceId")
+        names = _names(node.get("fields"))
+        if isinstance(dsid, str) and names:
+            out.append((dsid, names, path + ".fields", owner))
+    return out
+
+
+def layer_url(dsid, datasources, webmaps):
+    """The url of the layer a data source id names, or None when no layer
+    description says what fields it has, as for a widget's output."""
+    root, child = split_root(dsid, datasources)
+    ds = datasources.get(root)
+    ds = ds if isinstance(ds, dict) else {}
+    url, index = service_root(ds.get("url"))
+    if child is None:
+        found = (url, index) if not ds.get("isOutputFromWidget") else None
+    elif ds.get("type") == "WEB_MAP":
+        got = webmaps.get(ds.get("itemId"))
+        if not isinstance(got, tuple):
+            return None
+        entries, mapsvc = got
+        found = entries[child]["check"] if child in entries else None
+        best = None if found else map_service_of(child, mapsvc)
+        if best:
+            found = (mapsvc[best]["url"], child.rsplit("-", 1)[-1])
+    else:
+        found = (url, child.rsplit("-", 1)[-1])
+    return "%s/%s" % found if found and found[0] and found[1] else None
+
+
 def webmap_items(app):
     """The web map item ids an app's WEB_MAP data sources name."""
     out = set()
@@ -1077,6 +1172,9 @@ class Report(object):
         self.items_read = 0
         self.items_total = 0
         self.unused_before = []   # --before urls no reference needed
+        self.fields_asked = False   # --fields
+        self.fields_checked = 0
+        self.fields_skipped = 0
 
     def count(self, status):
         return sum(1 for f in self.findings if f[2].status == status)
@@ -1086,8 +1184,39 @@ class Report(object):
         return bool(self.only_data or self.only_resource)
 
 
+def check_fields(report, apps, webmaps, resolved, field_get):
+    """Add a finding for each field a widget asks for and its layer lacks.
+
+    resolved holds the data source ids that resolve. A field of one that does
+    not is not looked up: the binding itself is already reported.
+    """
+    layers = {}
+    for name, app in apps:
+        for dsid, names, path, owner in field_uses(app):
+            url = layer_url(dsid, app["dataSources"], webmaps)
+            if dsid not in resolved or not url:
+                report.fields_skipped += len(names)
+                continue
+            if url not in layers:
+                try:
+                    layers[url] = layer_fields(field_get(url))
+                except Unread as exc:
+                    layers[url] = None
+                    report.unread.append(("layer %s" % url, "%s" % exc))
+            if layers[url] is None:
+                continue
+            report.fields_checked += len(names)
+            for field in names:
+                if field.lower() not in layers[url]:
+                    report.findings.append((name, Ref(dsid, path, owner),
+                                            Verdict(DANGLING, "it asks for "
+                                                    "field '%s', which layer "
+                                                    "%s does not have"
+                                                    % (field, url))))
+
+
 def audit(surfaces, webmap_get, service_get, item_get, before=None,
-          scale=0):
+          scale=0, field_get=None):
     """Audit one app. surfaces is [(name, loader)]; loaders raise Unread.
     item_get reads a Map Image Layer item's /data. before maps a service url
     to a loader of that service's description from before a republish.
@@ -1164,6 +1293,15 @@ def audit(surfaces, webmap_get, service_get, item_get, before=None,
             # No widget reads it, so hiding the sublayer harms nothing.
             verdict = Verdict(OK)
         report.findings.append((name, ref, verdict))
+    for name, app in apps:
+        report.findings.extend((name, ref, verdict) for ref, verdict
+                               in lost_widgets(app))
+    if field_get:
+        check_fields(report, apps, webmaps, set(
+            ref.dsid for _, ref, verdict in verdicts
+            if verdict.status not in (DANGLING, UNJUDGED, NOT_AUDITED)),
+            field_get)
+        report.fields_asked = True
     for name, app, found in refs:
         report.surfaces.append((name, len(app["widgets"]), len(found)))
         if not app["widgets"] and not found:
@@ -1268,6 +1406,12 @@ def describe(report):
                    "checked by id only: no recorded name was there to "
                    "compare, so a renumber would read ok. Give --before, or "
                    "a web map that records sublayer names." % id_only)
+    if report.fields_asked:
+        out.append("")
+        out.append("NOTE         field names: %d checked, %d not checked "
+                   "because their data source is a widget's output or does "
+                   "not resolve" % (report.fields_checked,
+                                    report.fields_skipped))
     out.append("")
     out.append("references: %d found, %d ok, %d dangling, %d unjudged, "
                "%d inert, %d not audited"
@@ -1301,11 +1445,15 @@ def describe(report):
         # useDataSources entry carries the same id under two keys.
         bound = len([key for key, _ in grouped(report)
                      if key[3] == DANGLING])
+        lost = any(v.status == DANGLING and (
+            WIDGET_ID.match(ref.dsid) or ref.path.endswith(".fields"))
+            for _, ref, v in report.findings)
         moved = len([key for key, _ in grouped(report)
                      if key[3] == RENUMBERED])
         verdict = " ".join(text for text in (
-            bound and "%d widget binding(s) point at a layer that does not "
-            "exist." % bound,
+            bound and "%d widget binding(s) point at a layer%s that does not "
+            "exist." % (bound, ", a field or a widget"
+                        if lost else ""),
             moved and "%d widget binding(s) point at a layer id that now "
             "names another layer: see RENUMBERED." % moved) if text)
     elif report.count(INERT):
@@ -1384,6 +1532,12 @@ FILTER_TYPES = {"esriFieldTypeString": "string",
                 "esriFieldTypeDouble": "double",
                 "esriFieldTypeSingle": "double",
                 "esriFieldTypeDate": "date"}
+
+
+# Statistics that need numbers, and the field types that hold text.
+MATH_STATS = ("sum", "avg", "stddev", "var")
+TEXT_TYPES = ("esriFieldTypeString", "esriFieldTypeGUID",
+              "esriFieldTypeGlobalID")
 
 
 class Removed(Exception):
@@ -1522,6 +1676,11 @@ def query_returns(ds, layer, flag):
         if isinstance(name, str) and not known(name):
             flag("field-gone", BROKEN, "a statistic reads '%s', which the "
                  "layer does not have" % name)
+        elif isinstance(name, str) and name.lower() in fields and \
+                ("%s" % stat.get("statisticType")).lower() in MATH_STATS and \
+                fields[name.lower()][1] in TEXT_TYPES:
+            flag("stat-type", BROKEN, "it takes the %s of '%s', which holds "
+                 "text" % (stat["statisticType"], name))
     for name in _names(ds.get("outFields")):
         if name != "*" and not known(name):
             flag("field-gone", BROKEN, "it asks for field '%s', which the "
@@ -1541,6 +1700,13 @@ def query_returns(ds, layer, flag):
             flag("field-gone", BROKEN, "it filters on '%s', which the layer "
                  "does not have" % name)
             continue
+        limit = rule.get("constraint")
+        if isinstance(limit, dict) and limit.get("type") == "relativeDate" \
+                and not ("%s" % rule.get("operator")).endswith("within_last"):
+            flag("relative-date", BROKEN, "it filters '%s' by a relative date "
+                 "with the operator %s. The author's dashboards showed Cannot "
+                 "access data for every operator but is_within_last"
+                 % (name, rule.get("operator")))
         want = FILTER_TYPES.get(fields[name.lower()][1]) \
             if name.lower() in fields else None
         if want and isinstance(field.get("type"), str) and \
@@ -1945,6 +2111,99 @@ def dash_audit(load, webmap_get, layer_get):
 
 # ------------------------------------------------------------------ inputs
 
+# ---------------------------------------------------------------- buckets
+
+def read_buckets(path):
+    """The --buckets file: {"layer": url, "field": name, "buckets": {name:
+    where clause}}. Raises ValueError for one that cannot be used."""
+    try:
+        doc = read_json_file(path)
+    except Unread as exc:
+        raise ValueError("--buckets %s" % exc)
+    doc = doc if isinstance(doc, dict) else {}
+    buckets = doc.get("buckets")
+    if service_root(doc.get("layer"))[1] is None \
+            or not isinstance(doc.get("field"), str) \
+            or not isinstance(buckets, dict) or not buckets \
+            or not all(isinstance(w, str) and w.strip()
+                       for w in buckets.values()):
+        raise ValueError("--buckets %s must hold a layer url, a field and "
+                         "buckets, an object of name and where clause" % path)
+    return doc
+
+
+def count_by_value(get, url, oid, field, where):
+    """{value: rows} of field for the rows that where keeps."""
+    stat = {"statisticType": "count", "onStatisticField": oid,
+            "outStatisticFieldName": "bucket_rows"}
+    doc = get(url + "/query", params={
+        "where": where, "groupByFieldsForStatistics": field,
+        "outStatistics": json.dumps([stat])})
+    problem = payload_error(doc)
+    if problem:
+        raise Unread("%s: %s" % (where, problem))
+    rows = doc.get("features") if isinstance(doc, dict) else None
+    if not isinstance(rows, list) or doc.get("exceededTransferLimit"):
+        raise Unread("%s: the layer did not return a whole list of values"
+                     % where)
+    out = {}
+    for row in rows:
+        got = dict((k.lower(), v) for k, v in row["attributes"].items())
+        out[got[field.lower()]] = got["bucket_rows"]
+    return out
+
+
+def check_buckets(doc, get):
+    """(lines, report document, exit code) for one --buckets file.
+
+    The rows no bucket keeps are counted as all rows less the rows that any
+    bucket keeps. NOT (a OR b) would miss a null: it is neither true nor false.
+    """
+    url, field, buckets = doc["layer"].rstrip("/"), doc["field"], doc["buckets"]
+    out = ["deadwidget: %d bucket(s) on %s of %s" % (len(buckets), field, url)]
+    try:
+        layer = get(url)
+        if field.lower() not in layer_fields(layer):
+            raise Unread("the layer has no field %s" % field)
+        oid = layer.get("objectIdField") or [
+            name for name, kind in layer_fields(layer).values()
+            if kind == "esriFieldTypeOID"][0]
+
+        def count(where):
+            return count_by_value(get, url, oid, field, where)
+
+        whole = count("1=1")
+        kept = count(" OR ".join("(%s)" % w for w in buckets.values()))
+        each = dict((name, count(where)) for name, where in buckets.items())
+    except (Unread, LookupError, TypeError, AttributeError) as exc:
+        out += ["  could not be read: %s" % exc, "VERDICT: INCOMPLETE. The "
+                "rows could not be counted, so this run proves nothing."]
+        return out, {"mode": "buckets", "exit": 2, "unread": "%s" % exc}, 2
+    lost = dict((v, n - kept.get(v, 0)) for v, n in whole.items()
+                if n != kept.get(v, 0))
+    twice = dict((v, sum(b.get(v, 0) for b in each.values()) - n)
+                 for v, n in kept.items())
+    twice = dict((v, n) for v, n in twice.items() if n)
+    for name in sorted(each):
+        out.append("  %6d row(s) %s%s" % (
+            sum(each[name].values()), name,
+            "" if each[name] else "   EMPTY: no row has this value"))
+    for word, rows in (("in no bucket", lost), ("counted twice", twice)):
+        for value in sorted(rows, key=lambda v: (-rows[v], "%s" % (v,))):
+            out.append("  %6d row(s) %s: %s = %s" % (
+                rows[value], word, field, json.dumps(value)))
+    code = 1 if lost or twice else 0
+    out.append("%d row(s) in the layer, %d in no bucket, %d counted more than "
+               "once" % (sum(whole.values()), sum(lost.values()),
+                         sum(twice.values())))
+    out.append("VERDICT: " + ("the buckets do not add up to the layer." if code
+                              else "every row is in exactly one bucket."))
+    return out, {"mode": "buckets", "exit": code, "layer": url, "field": field,
+                 "buckets": dict((n, sum(b.values())) for n, b in each.items()),
+                 "inNoBucket": [[v, n] for v, n in lost.items()],
+                 "countedTwice": [[v, n] for v, n in twice.items()]}, code
+
+
 def redact(text, secret):
     """text without secret, raw or in either form a url gives it.
     urlencode writes a space as +, quote writes it as %20."""
@@ -1968,14 +2227,15 @@ def read_json_file(path):
 
 
 def http_json(url, token=None, referer=None, bust=False,
-              limit=MAX_BODY_BYTES, timeout=HTTP_TIMEOUT, redirect_ok=None):
+              limit=MAX_BODY_BYTES, timeout=HTTP_TIMEOUT, redirect_ok=None,
+              query=None):
     """GET url?f=json and parse it. Any failure is Unread, token redacted.
 
     A redirect is followed only to a url redirect_ok accepts, when given:
     the Location of a redirect usually keeps the query, token included, and
     a service must not send a run to a host it does not read.
     """
-    params = {"f": "json"}
+    params = dict(query or {}, f="json")
     # A message names the url without its user:password@.
     shown = strip_userinfo(url)
     if bust:
@@ -2134,6 +2394,19 @@ def parse_services(specs, flag="--service"):
     return out
 
 
+def parse_layers(specs):
+    """--layer URL=FILE pairs, keyed by service url and layer id."""
+    out = {}
+    for spec in specs:
+        url, _, path = spec.partition("=")
+        root, index = service_root(url)
+        if not path or index is None:
+            raise ValueError("--layer takes URL=FILE, where URL ends in "
+                             "MapServer or FeatureServer and a layer id")
+        out["%s/%s" % (root, index)] = path
+    return out
+
+
 def parse_keyed(specs, flag, layer):
     """--dash-service ITEMID=FILE or, with layer, --dash-layer
     ITEMID/LAYERID=FILE pairs, keyed by ITEMID or ITEMID/LAYERID."""
@@ -2226,6 +2499,17 @@ def _parse(argv):
                     help="the scale the app opens at, as the denominator "
                          "(24000 for 1:24000). A filter on a layer whose "
                          "scale range hides it there is OUT OF SCALE.")
+    ap.add_argument("--fields", action="store_true",
+                    help="also check the field names each widget asks for "
+                         "against its layer. Offline this needs --layer.")
+    ap.add_argument("--layer", action="append", default=[],
+                    metavar="URL=FILE",
+                    help="with --fields, offline: a layer's ?f=json "
+                         "description, where URL ends in the layer id. "
+                         "Repeatable.")
+    ap.add_argument("--buckets", metavar="FILE",
+                    help="count the rows of a layer that no filter in this "
+                         "file keeps, and those that two keep")
     ap.add_argument("--dashboard", action="store_true",
                     help="the input is an ArcGIS Dashboards item's /data, not "
                          "an Experience Builder app")
@@ -2344,13 +2628,14 @@ def _fetcher(args, token):
     def host_ok(url):
         return reads_host(url, args.portal, trusted)
 
-    def get(url, bust=False):
+    def get(url, bust=False, params=None):
         if not reads_host(url, args.portal, trusted):
             raise Unread("not on the portal's host or a host named with "
                          "--trust-host, so it was not fetched")
         secret = token if token and token_ok(url) else None
         return http_json(url, secret, referer, bust,
-                         redirect_ok=token_ok if secret else host_ok)
+                         redirect_ok=token_ok if secret else host_ok,
+                         query=params)
     return get, rest, referer
 
 
@@ -2456,6 +2741,9 @@ def main(argv=None, environ=None):
     environ = os.environ if environ is None else environ
     if args.self_test:
         return self_test()
+    if args.buckets:
+        return _buckets(args, (args.token or environ.get(TOKEN_ENV)
+                               or "").strip() or None)
     online = bool(args.portal or args.item)
     if online and args.app:
         return _usage("give APP_JSON or --portal and --item, not both")
@@ -2464,6 +2752,11 @@ def main(argv=None, environ=None):
                       "--self-test to verify the tool without them.")
     if args.apply and not args.out:
         return _usage("--apply needs --out")
+    if args.layer and not args.fields:
+        return _usage("--layer needs --fields")
+    if args.dashboard and args.fields:
+        return _usage("--dashboard always checks fields, so --fields has no "
+                      "meaning there")
     if args.dashboard and (args.resource or args.service or args.layer_item
                            or args.before or args.app_scale):
         return _usage("--resource, --service, --layer-item, --before and "
@@ -2476,7 +2769,7 @@ def main(argv=None, environ=None):
         # The saved app JSON is often the only copy from before an edit.
         # A spec such as ITEMID=FILE is tried whole and after its "=".
         for spec in ([args.app, args.resource] + args.webmap + args.service
-                     + args.layer_item + args.before + args.dash_layer
+                     + args.layer_item + args.layer + args.before + args.dash_layer
                      + args.dash_service):
             for path in [spec] + (spec or "").split("=", 1)[1:]:
                 if (path and os.path.exists(path)
@@ -2521,10 +2814,21 @@ def main(argv=None, environ=None):
                           for url, path in parse_services(
                               args.before, "--before").items())
             loaders = _online(args, token) if online else _offline(args)
+            layers = parse_layers(args.layer)
         except ValueError as exc:
             return _usage(exc)
+
+        def field_get(url):
+            """A layer's description: loaders[2] reads any url online."""
+            if online:
+                return loaders[2](url)
+            if url not in layers:
+                raise Unread("no --layer file was given for this url")
+            return read_json_file(layers[url])
+
         return _run(args, token, *loaders, before=before,
-                    scale=args.app_scale)
+                    scale=args.app_scale,
+                    field_get=field_get if args.fields else None)
     except Exception as exc:
         # Deliberately broad. Exit 1 means "dangling references found", so a
         # crash on input nobody foresaw must never leave with it.
@@ -2556,9 +2860,10 @@ def flushed(code, stream):
 
 
 def _run(args, token, surfaces, webmap_get, service_get, item_get, source,
-         before=None, scale=0):
+         before=None, scale=0, field_get=None):
     """Audit, print, and write the report file behind --apply."""
-    report = audit(surfaces, webmap_get, service_get, item_get, before, scale)
+    report = audit(surfaces, webmap_get, service_get, item_get, before, scale,
+                   field_get)
     return _emit(args, token, describe(report),
                  lambda: document(report, source), exit_code(report))
 
@@ -2569,6 +2874,23 @@ def _dash_run(args, token, load, webmap_get, layer_get, source):
     return _emit(args, token, dash_describe(findings, counts, unread, reads),
                  lambda: dash_document(findings, counts, unread, source),
                  dash_exit(findings, unread))
+
+
+def _buckets(args, token):
+    """The --buckets mode. The layer url is the operator's own, so its host is
+    read, and it gets the token, as the portal's host does."""
+    if args.app or args.item or args.dashboard or args.fields:
+        return _usage("--buckets is a mode of its own: give it the file, and "
+                      "--out if you want a report")
+    if args.apply and not args.out:
+        return _usage("--apply needs --out")
+    try:
+        doc = read_buckets(args.buckets)
+    except ValueError as exc:
+        return _usage(exc)
+    args.portal = args.portal or doc["layer"]
+    lines, report, code = check_buckets(doc, _fetcher(args, token)[0])
+    return _emit(args, token, lines, lambda: report, code)
 
 
 def _emit(args, token, lines, report_doc, code):
@@ -4961,6 +5283,33 @@ def self_test():
         ["junk", {"type": "filterRule", "field": 5},
          {"type": "filterRule", "field": {"name": 5}}])) == [],
           "a filter rule with no field name is skipped, not a crash")
+    # relative-date and stat-type.
+    def dated(operator, limit):
+        return mutate(lambda d: w(d, 0)["datasets"][0]["filter"][
+            "rules"].append({"type": "filterRule", "operator": operator,
+                             "field": {"name": "opened", "type": "date"},
+                             "constraint": limit}))
+    check(dated("is_on", {"type": "relativeDate", "value": "today"})
+          == [(BROKEN, "relative-date")],
+          "relative-date: a relative date with is_on is BROKEN  "
+          "<-- pinned defect")
+    check(dated("is_within_last", {"type": "relativeDate", "unit": "day",
+                                   "value": 7}) == []
+          and dated("is_on", {"type": "period", "value": "today"}) == []
+          and dated("is_on", "junk") == [],
+          "relative-date: is_within_last, a period and a constraint that is "
+          "not an object are left alone")
+
+    def summed(field, kind):
+        return mutate(lambda d: w(d, 2)["datasets"][0].update(
+            statisticDefinitions=[stat(field, "value", kind)]))
+    check(summed("status", "avg") == [(BROKEN, "stat-type")],
+          "stat-type: an average of a text field is BROKEN  "
+          "<-- pinned defect")
+    check(summed("status", "count") == [] and summed("status", "max") == []
+          and summed("cost", "avg") == [] and summed("ESRI_OID", "sum") == [],
+          "stat-type: a count or a maximum of text is allowed, and so is an "
+          "average of a number")
     # Rule 3, filter-type.
     check(mutate(lambda d: w(d, 0)["datasets"][0]["filter"]["rules"][0][
         "rules"][0]["field"].update(type="integer")) ==
@@ -5400,6 +5749,8 @@ def self_test():
                          self.headers.get("X-Esri-Authorization"),
                          self.requestline))
             code, body = routes.get(parts.path, (404, "not found"))
+            if callable(body):
+                body = body(query)
             raw = body if isinstance(body, str) else json.dumps(body)
             raw = raw.encode("utf-8")
             self.send_response(code)
@@ -5671,6 +6022,235 @@ def self_test():
               "not be read" in out and "only http and https" in out,
               "online: a web map layer with a file: url leaves its sublayers "
               "UNJUDGED and fetches nothing  <-- pinned defect")
+        # ---- widget ids and field names
+        hall = live + "/server/rest/services/Hosted/Hall/FeatureServer"
+        rooms = live + "/server/rest/services/Rooms/MapServer"
+        small_map = {"operationalLayers": [
+            {"id": "L-1", "layerType": "ArcGISFeatureLayer", "title": "Hall",
+             "url": hall + "/0"},
+            {"id": "M-2", "layerType": "ArcGISMapServiceLayer",
+             "title": "Rooms", "url": rooms}]}
+
+        def asks(dsid, *names, **more):
+            return dict({"dataSourceId": dsid, "mainDataSourceId": dsid,
+                         "fields": list(names)}, **more)
+        wired = {
+            "widgets": {
+                "widget_1": {"label": "Map", "useDataSources": [
+                    {"dataSourceId": "dataSource_1"}]},
+                "widget_2": {"label": "Table", "useMapWidgetIds": ["widget_1"],
+                             "useDataSources": [
+                                 asks("dataSource_1-L-1", "NAME", "Status"),
+                                 asks("dataSource_1-M-2-3", "room"),
+                                 asks("dataSource_2", "NAME"),
+                                 asks("dataSource_3-0", "NAME"),
+                                 asks("dataSource_4", "count_all")]}},
+            "messageConfigs": {"messageConfig_1": {
+                "widgetId": "widget_2", "actions": [
+                    {"widgetId": "widget_1", "messageWidgetId": "widget_2"}]}},
+            "layouts": {"layout_1": {"content": {
+                "0": {"widgetId": "widget_1"}, "1": {"widgetId": "widget_2"},
+                "2": {"sectionId": "section_1", "widgetId": ""}}}},
+            "dataSources": {
+                "dataSource_1": {"type": "WEB_MAP", "itemId": wm_id},
+                "dataSource_2": {"type": "FEATURE_LAYER", "url": hall + "/0"},
+                "dataSource_3": {"type": "FEATURE_SERVICE", "url": hall},
+                "dataSource_4": {"type": "FEATURE_LAYER", "url": hall + "/0",
+                                 "isOutputFromWidget": True}}}
+        hall_layer = {"fields": [{"name": "name", "type": "x"},
+                                 {"name": "STATUS", "type": "x"}]}
+
+        def wire(doc, layer=hall_layer):
+            reset(doc)
+            routes[rest + app_id + "/data"] = (200, doc)
+            routes[rest + wm_id + "/data"] = (200, small_map)
+            for url, body in ((hall, {"layers": [{"id": 0}]}),
+                              (rooms, {"layers": [{"id": 3}]}),
+                              (hall + "/0", layer),
+                              (rooms + "/3", {"fields": [
+                                  {"name": "ROOM", "type": "x"}]})):
+                routes[urllib.parse.urlsplit(url).path] = (200, body)
+        base_argv = ["--portal", live + "/", "--item", app_id]
+        with_fields = base_argv + ["--fields"]
+        wire(wired)
+        code, out, err = run_cli(with_fields)
+        check(code == 0 and "field names: 10 checked, 2 not checked" in out
+              and len([s for s in seen if s[1].endswith("Hall/FeatureServer/0")
+                       ]) == 1,
+              "--fields reads each layer once and checks the fields asked of a "
+              "web map layer, a sublayer, a layer and a service, whatever "
+              "their case")
+        check(run_cli(base_argv)[0] == 0 and "field names" not in
+              run_cli(base_argv)[1],
+              "without --fields no field is looked at")
+        renamed_layer = {"fields": [{"name": "name", "type": "x"},
+                                    {"name": "STATE", "type": "x"}]}
+        wire(wired, renamed_layer)
+        code, out, err = run_cli(with_fields)
+        check(code == 1 and "it asks for field 'Status', which layer %s/0 "
+              "does not have" % hall in out and "widget_2 (Table)" in out
+              and "a layer, a field or a widget that does not exist" in out
+              and out.count("asks for field") == 1,
+              "a field that a republish renamed is DANGLING in the widget "
+              "that asks for it  <-- pinned defect")
+        wire(wired, {"error": {"code": 499, "message": "Token Required"}})
+        code, out, err = run_cli(with_fields)
+        check(code == 2 and "layer %s/0: error 499" % hall in out
+              and "field names: 2 checked" in out,
+              "a layer that would not answer is unread, not clean  "
+              "<-- pinned defect")
+        gone = copy(wired)
+        gone["widgets"]["widget_2"]["useDataSources"].append(
+            asks("dataSource_1-M-2-9", "NAME"))
+        wire(gone)
+        code, out, err = run_cli(with_fields)
+        check(code == 1 and out.count("DANGLING ") == 1
+              and "field names: 10 checked, 4 not checked" in out,
+              "the fields of a binding that is dangling are not reported "
+              "again")
+        unmapped = copy(wired)
+        wire(unmapped)
+        routes[rest + wm_id + "/data"] = (404, "gone")
+        check(run_cli(with_fields)[0] == 2,
+              "with no web map its layers' fields are not checked, and the "
+              "run is incomplete")
+
+        lost = copy(wired)
+        lost["messageConfigs"]["messageConfig_1"]["actions"][0][
+            "widgetId"] = "widget_8"
+        lost["messageConfigs"]["messageConfig_1"]["actions"][0][
+            "messageWidgetId"] = "widget_7"
+        lost["widgets"]["widget_2"]["useMapWidgetIds"] = ["widget_1",
+                                                          "widget_9"]
+        wire(lost)
+        code, out, err = run_cli(base_argv)
+        check(code == 1 and "DANGLING     widget_8" in out
+              and "DANGLING     widget_7" in out
+              and "at widgets.widget_2.useMapWidgetIds[1]" in out
+              and "a layer, a field or a widget that does not exist" in out
+              and "3 widget binding(s)" in out,
+              "an action and a map setting that name a deleted widget are "
+              "DANGLING  <-- pinned defect")
+        hole = copy(wired)
+        hole["layouts"]["layout_1"]["content"]["3"] = {"widgetId": "widget_8"}
+        wire(hole)
+        code, out, err = run_cli(base_argv)
+        check(code == 0 and "INERT        widget_8" in out
+              and "the layout cell is empty" in out,
+              "a layout cell whose widget is gone is INERT and fails nothing")
+
+        # ---- the same check with saved files
+        for stem, body in (("w-app", wired), ("w-map", small_map),
+                           ("w-hall", {"layers": [{"id": 0}]}),
+                           ("w-rooms", {"layers": [{"id": 3}]}),
+                           ("w-l0", hall_layer)):
+            put(stem + ".json", body)
+
+        def at(stem):
+            return os.path.join(tmp, stem + ".json")
+        saved = [at("w-app"), "--webmap", at("w-map"), "--service",
+                 hall + "=" + at("w-hall"), "--service",
+                 rooms + "=" + at("w-rooms"), "--fields", "--layer",
+                 hall + "/0=" + at("w-l0")]
+        code, out, err = run_cli(saved)
+        check(code == 2 and "no --layer file was given for this url" in out
+              and "field names: 4 checked" in out,
+              "offline, a layer with no --layer file is unread and the others "
+              "are checked")
+        for bad in (["x.json", "--layer", hall + "/0=y"],
+                    ["x.json", "--fields", "--layer", hall + "=y"],
+                    ["x.json", "--dashboard", "--fields"]):
+            check(run_cli(bad)[0] == 64, "%s is a usage error"
+                  % " ".join(a for a in bad if a.startswith("--")))
+
+        # ---- buckets
+        table = [("Open", 5), ("Closed", 3), ("On hold", 2), (None, 4)]
+        wheres = {"1=1": [0, 1, 2, 3], "S='Open'": [0], "S<>'Closed'": [0, 2],
+                  "S='Closed'": [1], "S='Gone'": [], "S IS NULL": [3],
+                  "S='On hold'": [2]}
+        faults = {}
+
+        def answer(query):
+            where = query["where"]
+            rows = set()
+            for part in where.split(" OR "):
+                rows |= set(wheres[part.strip("()")])
+            stats = json.loads(query["outStatistics"])[0]
+            if stats["onStatisticField"] != "FID":
+                return {"error": {"code": 400, "message": "bad statistic"}}
+            return dict({"features": [{"attributes": {
+                "S": table[n][0], "BUCKET_ROWS": table[n][1]}}
+                for n in sorted(rows)]}, **faults)
+
+        def bucket_run(buckets, extra=(), layer=None, env=None, field="s"):
+            reset()
+            routes[urllib.parse.urlsplit(hall).path + "/0"] = (
+                200, layer or {"objectIdField": "FID", "fields": [
+                    {"name": "FID", "type": "esriFieldTypeOID"},
+                    {"name": "S", "type": "esriFieldTypeString"}]})
+            routes[urllib.parse.urlsplit(hall).path + "/0/query"] = (
+                200, answer)
+            put("buckets.json", {"layer": hall + "/0", "field": field,
+                                 "buckets": buckets})
+            return run_cli(["--buckets", at("buckets")] + list(extra), env)
+        code, out, err = bucket_run({"Open": "S='Open'", "Done": "S='Closed'"})
+        check(code == 1 and "4 row(s) in no bucket: s = null" in out
+              and '2 row(s) in no bucket: s = "On hold"' in out
+              and "14 row(s) in the layer, 6 in no bucket, 0 counted" in out,
+              "a value nobody listed and a null are both in no bucket  "
+              "<-- pinned defect")
+        code, out, err = bucket_run({
+            "Open": "S='Open'", "Active": "S<>'Closed'",
+            "Done": "S='Closed'", "None": "S IS NULL"})
+        check(code == 1 and '5 row(s) counted twice: s = "Open"' in out
+              and "0 in no bucket, 5 counted" in out,
+              "a row that two buckets keep is counted twice, although nothing "
+              "is missing  <-- pinned defect")
+        whole_set = {"Open": "S='Open'", "Hold": "S='On hold'",
+                     "Done": "S='Closed'", "None": "S IS NULL",
+                     "Old": "S='Gone'"}
+        report_path = os.path.join(tmp, "bucket-report.json")
+        code, out, err = bucket_run(whole_set, ["--out", report_path,
+                                                "--apply"], env=token)
+        with io.open(report_path, encoding="ascii") as handle:
+            wrote = json.load(handle)
+        check(code == 0 and "0 row(s) Old   EMPTY" in out
+              and "every row is in exactly one bucket" in out
+              and wrote["buckets"]["Open"] == 5 and wrote["inNoBucket"] == []
+              and all(s[5] == "Bearer " + token for s in seen),
+              "buckets that share out every row pass, an empty one is named, "
+              "and the layer gets the token")
+        code, out, err = bucket_run(whole_set, layer={"fields": [
+            {"name": "FID", "type": "esriFieldTypeOID"},
+            {"name": "S", "type": "esriFieldTypeString"}]})
+        check(code == 0, "a layer that names no objectIdField is read by its "
+                         "object id field's type")
+        faults["exceededTransferLimit"] = True
+        code, out, err = bucket_run(whole_set)
+        faults.clear()
+        check(code == 2 and "did not return a whole list" in out
+              and "INCOMPLETE" in out,
+              "a list of values that was cut short proves nothing  "
+              "<-- pinned defect")
+        code, out, err = bucket_run(whole_set, field="nope")
+        check(code == 2 and "the layer has no field nope" in out,
+              "a field the layer lacks is an error, not an empty count")
+        code, out, err = bucket_run(whole_set, layer={
+            "objectIdField": "X", "fields": [{"name": "S", "type": "x"}]})
+        check(code == 2 and "bad statistic" in out,
+              "an error inside a 200 reply is not a count of zero  "
+              "<-- pinned defect")
+        code, out, err = bucket_run(whole_set, layer={
+            "fields": [{"name": "S", "type": "x"}]})
+        check(code == 2, "a layer with no object id field cannot be counted")
+        for bad in ({}, {"A": ""}, {"A": 5}):
+            check(bucket_run(bad)[0] == 64,
+                  "buckets %r are a usage error" % (bad,))
+        check(run_cli(["--buckets", at("absent")])[0] == 64
+              and bucket_run(whole_set, ["--dashboard"])[0] == 64
+              and bucket_run(whole_set, ["--apply"])[0] == 64,
+              "so are a missing file, a second mode and --apply without --out")
+
         # ---- dashboards online: the item, then its service, then the layer
         dash_id = "e" * 32
         live_base = live + "/server/rest/services"

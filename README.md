@@ -21,7 +21,7 @@ filters a layer that a scale range hides at the scale the app opens at. The rang
 the web map or published by the map service. A range on a group above the layer makes the verdict
 `UNJUDGED` only when that range would hide the layer at the app's scale, because the tool does not
 know whether the SDK applies it to the layer. Otherwise there is no finding. With `--dashboard` it lints an ArcGIS
-Dashboards item with twelve rules, for example a chart series bound to a field that its dataset
+Dashboards item with fourteen rules, for example a chart series bound to a field that its dataset
 does not return.
 
 The link that broke is a string in the app configuration, such as
@@ -72,24 +72,24 @@ PASS  and a failed run prints the failures and returns 1
 PASS  importing the tool as a module runs nothing
 PASS  and writes no bytecode file next to the tool  <-- pinned defect
 --------------------------------------------------------------------
-494 assertions, 0 failed
+522 assertions, 0 failed
 ```
 
-The full run prints all 494 assertions. The `...` line above is where this block is cut.
+The full run prints all 522 assertions. The `...` line above is where this block is cut.
 
 ## Requirements
 
 Python 3.9 or newer and nothing else. No `arcgis` package, no `arcpy`, and no third-party
 package. Offline mode reads saved JSON files. Online mode uses `urllib` from the standard library.
 
-The same 494 assertions pass on Windows (Python 3.13.2) and on Ubuntu (Python 3.12.3), with
+The same 522 assertions pass on Windows (Python 3.13.2) and on Ubuntu (Python 3.12.3), with
 `-W error`, and the two runs print identical output once the Windows carriage returns are removed.
 Branch coverage of `deadwidget.py` under `--self-test` is 100 percent (2770 statements, 764
 branches), measured on Windows with Python 3.13.2 and `coverage run --branch`, with no line
 excluded. `pyflakes` reports nothing on Windows.
 The Ubuntu host has neither `coverage` nor `pyflakes`. The file parses with
 `ast.parse(..., feature_version=(3, 9))`, and `-W error deadwidget.py --self-test` prints
-`494 assertions, 0 failed` on Windows with Python 3.9.25 as well.
+`522 assertions, 0 failed` on Windows with Python 3.9.25 as well.
 
 ```
 git clone https://github.com/uhsear/deadwidget.git
@@ -131,6 +131,8 @@ Online, the tool reads all of these itself:
 set DEADWIDGET_TOKEN=<token>
 python deadwidget.py --portal https://org.maps.arcgis.com --item <app item id>
 python deadwidget.py --dashboard --portal https://org.maps.arcgis.com --item <dashboard item id>
+python deadwidget.py --portal https://org.maps.arcgis.com --item <app item id> --fields
+python deadwidget.py --buckets buckets.json
 ```
 
 | Flag | Default | What it does |
@@ -142,6 +144,9 @@ python deadwidget.py --dashboard --portal https://org.maps.arcgis.com --item <da
 | `--layer-item` | none | A Map Image Layer item's `/data` as `ITEMID=FILE`, for a web map layer added from that item. Repeatable. The tool names each item it needs. |
 | `--before` | none | A service description as `URL=FILE`, saved before a republish. A layer whose name moved to another id is `RENUMBERED`. Repeatable. A url that no reference needs exits 2. |
 | `--app-scale` | none | The scale the app opens at, as the denominator: `24000` for 1:24000. It must be a positive finite number, or the run exits 64. It wins over the web map's viewpoint. A filter on a layer whose scale range hides it at this scale is `OUT OF SCALE`. Not for `--dashboard`. |
+| `--fields` | off | Also check the field names each widget asks for against its layer. Not for `--dashboard`, which always checks fields. |
+| `--layer` | none | With `--fields`, offline: a layer's `?f=json` description as `URL=FILE`, where URL ends in the layer id. Repeatable. |
+| `--buckets` | none | A file of filters that should share out the rows of one layer. A mode of its own. See Buckets. |
 | `--dashboard` | off | The input is an ArcGIS Dashboards item's `/data`, not an Experience Builder app. See Dashboards. |
 | `--dash-layer` | none | With `--dashboard`, offline: a layer description as `ITEMID/LAYERID=FILE`, for the layer a dataset names. Repeatable. |
 | `--dash-service` | none | With `--dashboard`, offline: a layer item's service description as `ITEMID=FILE`, to tell a removed layer from an unread one. Repeatable. |
@@ -157,6 +162,17 @@ The tool is read-only. `--apply` writes the report file and nothing else. No fla
 portal.
 
 ## What it checks
+
+**A widget that was deleted.** A message action names the widget it listens to and the widget it
+acts on (`widgetId`, `messageWidgetId`). A table or a similar widget names its map widgets
+(`useMapWidgetIds`). When one of those ids is in no widget of the app, the reference is `DANGLING`.
+A layout cell that names a deleted widget is only an empty cell, so it is `INERT`. Esri publishes no
+schema for these keys. They were measured on real apps.
+
+**A field that was renamed.** The binding still resolves and the widget shows nothing. With
+`--fields` the tool reads each bound layer once and looks up every name in the `fields` list beside a
+data source id. The fields of a widget's own output are counted as not checked. A field name that a
+widget keeps only in an Arcade expression, or in another part of its config, is not seen.
 
 **How Experience Builder names a layer.** Esri's `DataSourceConstructorOptions` says that "every
 child data source has a data source id, which consists of parent data source id and jimuChildId".
@@ -554,6 +570,8 @@ layer item, and any other id is a layer of a web map, which `--webmap` supplies 
 | Rule | Level | Finds |
 |---|---|---|
 | `field-gone` | BROKEN | A group-by field, statistic field, output field, sort field, filter field or field-map side that the layer, or the query, does not have. |
+| `stat-type` | BROKEN | A sum, an average, a standard deviation or a variance of a text field. |
+| `relative-date` | BROKEN | A `relativeDate` filter whose operator is not `is_within_last` (or its negation). On the author's dashboards every tile with such a filter showed "Cannot access data". |
 | `filter-type` | BROKEN | A filter rule typed as one kind of field where the layer field is another. |
 | `series-unbound` | BROKEN | A serial chart series bound to a field that its query does not return, or a features chart over a query that groups. |
 | `column-unreturned` | BROKEN | A table column that its query does not return. |
@@ -603,6 +621,33 @@ VERDICT: 2 finding(s) bind a widget to data it cannot read.
 The online path, `--dashboard --portal ... --item ...`, reads the dashboard, its web maps, its
 layer items and their services over REST. The self-test serves those from a loopback
 `http.server` and asserts the same findings.
+
+## Buckets
+
+The categories of a chart, or the choices of a filter, are often typed by hand. A row whose value is
+on nobody's list disappears from every view, and a row that two filters keep is counted twice. No
+error is shown. Name the layer, one field to list the values by, and the filters:
+
+```json
+{"layer": "https://services.example.com/rest/services/Orders/FeatureServer/0",
+ "field": "STATUS",
+ "buckets": {"Open": "STATUS = 'Open'", "Done": "STATUS = 'Closed'"}}
+```
+
+```
+       5 row(s) Open
+       3 row(s) Done
+       4 row(s) in no bucket: STATUS = null
+       2 row(s) in no bucket: STATUS = "On hold"
+14 row(s) in the layer, 6 in no bucket, 0 counted more than once
+VERDICT: the buckets do not add up to the layer.
+```
+
+The tool asks the layer for counts only, never for rows. It exits 1 when a row is in no bucket or in
+two. A bucket that keeps nothing is marked `EMPTY` and fails nothing. A list of values that the
+layer cut short exits 2, so use a field with fewer values than the layer's `maxRecordCount`. The
+filters are sent in the url, and a server can refuse a very long one. The filters are read from
+your file and not from an app or a dashboard. This mode ran against the self-test's stub only.
 
 ## Exit codes
 
